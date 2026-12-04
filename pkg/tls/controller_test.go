@@ -19,6 +19,7 @@ package tls
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -70,6 +71,8 @@ var _ = Describe("SecurityProfileWatcher controller", func() {
 		apiServer              *configv1.APIServer
 		profileChanges         *atomicSlice[profileChange]
 		adherencePolicyChanges *atomicSlice[adherencePolicyChange]
+		// profileChangeHook, when set, runs at the start of the OnProfileChange callback.
+		profileChangeHook func()
 	)
 
 	BeforeEach(func() {
@@ -95,6 +98,7 @@ var _ = Describe("SecurityProfileWatcher controller", func() {
 		// Reset callback tracking.
 		profileChanges = &atomicSlice[profileChange]{}
 		adherencePolicyChanges = &atomicSlice[adherencePolicyChange]{}
+		profileChangeHook = nil
 	})
 
 	AfterEach(func() {
@@ -115,10 +119,13 @@ var _ = Describe("SecurityProfileWatcher controller", func() {
 
 		// Set up the TLS security profile watcher controller.
 		watcher := &SecurityProfileWatcher{
-			Client:                    mgr.GetClient(),
 			InitialTLSProfileSpec:     initialProfile,
 			InitialTLSAdherencePolicy: initialAdherencePolicy,
 			OnProfileChange: func(_ context.Context, oldSpec, newSpec configv1.TLSProfileSpec) {
+				if profileChangeHook != nil {
+					profileChangeHook()
+				}
+
 				profileChanges.Append(profileChange{old: oldSpec, new: newSpec})
 			},
 			OnAdherencePolicyChange: func(_ context.Context, oldPolicy, newPolicy configv1.TLSAdherencePolicy) {
@@ -368,5 +375,137 @@ var _ = Describe("SecurityProfileWatcher controller", func() {
 			Expect(change.old).To(Equal(configv1.TLSAdherencePolicyNoOpinion), "callback should receive the initial policy as old")
 			Expect(change.new).To(Equal(configv1.TLSAdherencePolicyStrictAllComponents), "callback should receive the current policy as new")
 		})
+	})
+
+	Context("when the TLS profile changed before the watcher started", func() {
+		It("should invoke the callback without any further update", func() {
+			// The operator was configured with the Modern profile,
+			// but the APIServer already uses the Intermediate one.
+			initialProfile, err := GetTLSProfileSpec(&configv1.TLSSecurityProfile{Type: configv1.TLSProfileModernType})
+			Expect(err).NotTo(HaveOccurred())
+			startManager(initialProfile, apiServer.Spec.TLSAdherence)
+
+			// Verify callback was invoked.
+			Eventually(profileChanges.Len).Should(Equal(1), "callback should be invoked once")
+
+			// Verify the callback received the correct profiles.
+			change := profileChanges.Index(0)
+			Expect(change.old).To(Equal(initialProfile), "callback should receive the initial profile as old")
+			currentProfile, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(change.new).To(Equal(currentProfile), "callback should receive the current profile as new")
+		})
+	})
+
+	Context("when another APIServer object changes", func() {
+		It("should not invoke the callback", func() {
+			// Start with the intermediate profile.
+			initialProfile, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
+			Expect(err).NotTo(HaveOccurred())
+			startManager(initialProfile, apiServer.Spec.TLSAdherence)
+
+			// Create another APIServer object with a different profile.
+			otherAPIServer := &configv1.APIServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "not-" + APIServerName,
+				},
+				Spec: configv1.APIServerSpec{
+					TLSSecurityProfile: &configv1.TLSSecurityProfile{
+						Type: configv1.TLSProfileModernType,
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, otherAPIServer)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, otherAPIServer)).To(Succeed())
+			})
+
+			// Update it as well, to cover both the add and the update events.
+			otherAPIServer.Spec.TLSSecurityProfile = &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileOldType,
+			}
+			Expect(k8sClient.Update(ctx, otherAPIServer)).To(Succeed())
+
+			// Verify callback was NOT invoked.
+			Consistently(profileChanges.Len).Should(Equal(0), "callback should not be invoked for another APIServer object")
+		})
+	})
+
+	Context("when a callback panics", func() {
+		It("should recover, keep running and report the change again on the next event", func() {
+			// Panic on the first invocation of the callback only.
+			var calls atomic.Int32
+			profileChangeHook = func() {
+				if calls.Add(1) == 1 {
+					panic("callback failure")
+				}
+			}
+
+			// Start with the intermediate profile.
+			initialProfile, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
+			Expect(err).NotTo(HaveOccurred())
+			startManager(initialProfile, apiServer.Spec.TLSAdherence)
+
+			// Update the APIServer to use the Modern profile, the callback panics.
+			apiServer.Spec.TLSSecurityProfile = &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileModernType,
+			}
+			Expect(k8sClient.Update(ctx, apiServer)).To(Succeed())
+
+			Eventually(calls.Load).Should(Equal(int32(1)), "callback should be invoked and panic")
+			Consistently(mgrDone).ShouldNot(BeClosed(), "manager should keep running after the panic")
+			Expect(profileChanges.Len()).To(Equal(0), "panicking invocation should not record a change")
+
+			// Update the APIServer to use the Old profile.
+			apiServer.Spec.TLSSecurityProfile = &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileOldType,
+			}
+			Expect(k8sClient.Update(ctx, apiServer)).To(Succeed())
+
+			// Verify the callback was invoked again.
+			Eventually(profileChanges.Len).Should(Equal(1), "callback should be invoked after the panic")
+
+			// The profile is not persisted when the callback panics,
+			// so the change is still reported against the initial profile.
+			change := profileChanges.Index(0)
+			Expect(change.old).To(Equal(initialProfile), "callback should receive the initial profile as old")
+			oldProfile, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(change.new).To(Equal(oldProfile), "callback should receive the current profile as new")
+		})
+	})
+})
+
+var _ = Describe("SecurityProfileWatcher event handling", func() {
+	It("should ignore an invalid TLS profile and handle the following valid one", func() {
+		initialProfile, err := GetTLSProfileSpec(nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		var changes []configv1.TLSProfileSpec
+
+		watcher := &SecurityProfileWatcher{
+			InitialTLSProfileSpec: initialProfile,
+			OnProfileChange: func(_ context.Context, _, newSpec configv1.TLSProfileSpec) {
+				changes = append(changes, newSpec)
+			},
+		}
+
+		apiServer := &configv1.APIServer{
+			ObjectMeta: metav1.ObjectMeta{Name: APIServerName},
+			Spec: configv1.APIServerSpec{
+				// A custom profile without the custom spec is invalid.
+				TLSSecurityProfile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileCustomType},
+			},
+		}
+		watcher.handle(ctx, apiServer)
+		Expect(changes).To(BeEmpty(), "callback should not be invoked for an invalid profile")
+		Expect(watcher.InitialTLSProfileSpec).To(Equal(initialProfile), "invalid profile should not be persisted")
+
+		apiServer.Spec.TLSSecurityProfile = &configv1.TLSSecurityProfile{Type: configv1.TLSProfileModernType}
+		watcher.handle(ctx, apiServer)
+
+		modernProfile, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changes).To(ConsistOf(modernProfile), "callback should be invoked for the valid profile")
 	})
 })
