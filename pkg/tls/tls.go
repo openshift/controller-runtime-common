@@ -25,6 +25,7 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	libgocrypto "github.com/openshift/library-go/pkg/crypto"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -124,6 +125,11 @@ func GetTLSProfileSpec(profile *configv1.TLSSecurityProfile) (configv1.TLSProfil
 // Note: CipherSuites are only set when MinVersion is below TLS 1.3, as Go's TLS 1.3 implementation
 // does not allow configuring cipher suites - all TLS 1.3 ciphers are always enabled.
 // See: https://github.com/golang/go/issues/29349
+//
+// When the Go runtime is in FIPS mode, TLS groups that are not FIPS-approved are
+// excluded from the curve preferences (see library-go's pkg/crypto FIPS helpers).
+// Groups excluded by FIPS policy are not reported as unsupported; only
+// unrecognized group names are.
 func NewTLSConfigFromProfile(profile configv1.TLSProfileSpec) (tlsConfig func(*tls.Config), unsupported []string, err error) {
 	minVersion, err := libgocrypto.TLSVersion(string(profile.MinTLSVersion))
 	if err != nil {
@@ -132,14 +138,34 @@ func NewTLSConfigFromProfile(profile configv1.TLSProfileSpec) (tlsConfig func(*t
 	cipherSuites, unsupportedCiphers := cipherCodes(profile.Ciphers)
 	curvePrefs, unsupportedGroups := libgocrypto.TLSGroupsToCurveIDs(profile.Groups)
 
+	// When the Go runtime is in FIPS mode, groups that are not FIPS-approved
+	// (e.g. X25519 and the ML-KEM hybrids) are excluded before conversion so
+	// that FIPS-enforcing TLS backends do not receive curve preferences they
+	// would reject. Unsupported groups are computed from the original profile
+	// groups above so that groups dropped by the FIPS allowlist are not
+	// misreported as unsupported.
+	fipsEnabled := libgocrypto.IsFIPSEnabled()
+	if fipsEnabled {
+		approvedGroups := libgocrypto.FIPSApprovedTLSGroups(profile.Groups)
+		if dropped := fipsDroppedGroups(profile.Groups, approvedGroups); len(dropped) > 0 {
+			klog.V(4).Infof("FIPS mode enabled: excluding non-approved TLS groups %q from curve preferences", dropped)
+		}
+		curvePrefs, _ = libgocrypto.TLSGroupsToCurveIDs(approvedGroups)
+	}
+
 	unsupported = unsupportedCiphers
 	for _, g := range unsupportedGroups {
 		unsupported = append(unsupported, string(g))
 	}
 
+	// A nonempty group list that yields no curve preferences after FIPS
+	// filtering must not leave previously configured curve preferences in
+	// place, as they may contain non-approved curves.
+	clearCurvePreferences := fipsEnabled && len(profile.Groups) > 0 && len(curvePrefs) == 0
+
 	return func(tlsConf *tls.Config) {
 		tlsConf.MinVersion = minVersion
-		if len(curvePrefs) > 0 {
+		if len(curvePrefs) > 0 || clearCurvePreferences {
 			tlsConf.CurvePreferences = curvePrefs
 		}
 
@@ -178,6 +204,24 @@ func SetNextProtos(protos ...string) func(*tls.Config) {
 	return func(c *tls.Config) {
 		c.NextProtos = p
 	}
+}
+
+// fipsDroppedGroups returns the groups present in groups but absent from
+// approved, preserving order. It is used to log which profile groups were
+// excluded by the FIPS allowlist.
+func fipsDroppedGroups(groups, approved []configv1.TLSGroup) []configv1.TLSGroup {
+	approvedSet := make(map[configv1.TLSGroup]struct{}, len(approved))
+	for _, g := range approved {
+		approvedSet[g] = struct{}{}
+	}
+
+	var dropped []configv1.TLSGroup
+	for _, g := range groups {
+		if _, ok := approvedSet[g]; !ok {
+			dropped = append(dropped, g)
+		}
+	}
+	return dropped
 }
 
 // cipherCode returns the TLS cipher code for an OpenSSL or IANA cipher name.
